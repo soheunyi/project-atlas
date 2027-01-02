@@ -76,6 +76,7 @@ function Blank({ why, reader }: { why: ReaderState["blank"]; reader: Reader }) {
   if (why === "none") return <div className="hp-empty"><p>There is no complete copy of this project on the Hub yet.</p><PushButton onClick={() => void reader.refresh()}>Look again</PushButton></div>;
   if (why === "failed") return <div className="hp-empty"><p role="alert">The Hub does not answer now.</p><PushButton onClick={() => void reader.refresh()}>Try again</PushButton></div>;
   if (why === "unreadable") return <div className="hp-empty"><p role="alert">This page cannot read the copy on the Hub.</p><PushButton onClick={() => void reader.refresh()}>Try again</PushButton></div>;
+  if (why === "regranted") return <div className="hp-empty"><p role="status">Access to this project may have changed. What was loaded before was removed from this page.</p><PushButton primary onClick={() => void reader.refresh()}>Open it again</PushButton></div>;
   return <p className="hp-empty" role="status">Loading…</p>;
 }
 

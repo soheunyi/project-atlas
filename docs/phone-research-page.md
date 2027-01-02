@@ -65,6 +65,8 @@ default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-
 | `significance` | `major`, `standard`, `minor`, or `null` for a record without a label. |
 | `id` | Small letters, digits and hyphens, at most 100, each one once. `current` is only for CURRENT. |
 
+**The grant.** Each answer about a project that the phone may read names the grant in `X-Atlas-Research-Access`, also a 404 and a 412. The value is 64 small hex digits. It is another one each time the user gives access, also if the project and its copy are the same. The page compares it in memory and never shows, stores or sends it.
+
 **All fields are required.** An overview with a missing field or an unknown value is not shown, and the page says that it cannot read the copy. Extra fields are dropped and never kept. **The page does not look for private paths.** It shows each text as it comes, so the writer must clear titles and texts first.
 
 ## What the page does
@@ -75,7 +77,12 @@ default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-
 | A text is opened | It asks for this one text, with the version of the overview in `If-Match`. CURRENT counts as opened while History shows. |
 | 412 | What is on the screen stays. Texts that were not loaded wait. The page offers the newer copy, and only the user changes to it. |
 | The newer copy is shown | All texts of the old one are dropped. Those that are open are loaded again. |
-| The page comes back to the front | It asks for the overview once. A newer copy is offered, not put in. There is no timer, because each request locks the registry for a moment. |
+| The page comes back to the front | It asks for the overview once, and then once for each other project to confirm its title. A newer copy is offered, not put in. There is no timer, because each request locks the registry for a moment. |
+| An overview names another grant | All texts and titles that were loaded before are dropped, for every project. The copy of this answer is shown, and the other titles are asked for again. |
+| A text names another grant | The same is dropped, and the text is not shown. The user opens the project again with a button, so a server that is not consistent cannot start an endless loop. |
+| An answer about another project names another grant | Its old title is dropped. |
+| The grant is missing | That proves nothing, so it counts as another grant if the loaded data has one. Only with a server that has never named a grant do loaded texts stay, as they did before there was a grant. |
+| The grant has another form | Everything is dropped, and the page says that it cannot read the copy. |
 | Another project is chosen | The old project is dropped at once, and a late answer for it is ignored. |
 | 401 or 403 | Everything is dropped, and open requests stop. A link opens the page again, where the server can show its form. |
 | 404 for a project | Its texts are dropped. The page says that there is no complete copy. |
@@ -85,6 +92,8 @@ Research text is only in the memory of the page: not in the storage of the brows
 
 ## Limits
 
+- A new grant is noticed with the next answer. Until then, and while the phone is offline, loaded text stays on the screen.
+- With a server that names no grant at all, the page cannot notice that access was given anew.
 - The preview in `web/src/hubPhone` is still separate. It has invented data and the conversation.
 - A file or a record that a text links to is only a name.
 - Not tested: a real iPhone with Safari and VoiceOver, the real proxy, and real copies.
