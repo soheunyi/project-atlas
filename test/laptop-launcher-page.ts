@@ -2,6 +2,7 @@
 // Deliver requests to the listener in memory. Never bind a port or run a Mac app.
 import fs from "node:fs";
 import http from "node:http";
+import { lateSaveTests } from "./laptop-late-save.ts";
 import { launcherSealTests } from "./laptop-seal-session.ts";
 import { Readable } from "node:stream";
 import { createElement } from "react";
@@ -54,10 +55,12 @@ function inMemory() {
 }
 
 export function launcherPageTests(start: () => Promise<{ token: string; authority: string; open: Mock<(args: string[]) => Promise<unknown>> }>) {
-  launcherSealTests(async () => {
+  const startInMemory = async () => {
     const { dispatch } = inMemory();
     return { dispatch, ...await start() };
-  });
+  };
+  launcherSealTests(startInMemory);
+  lateSaveTests(startInMemory);
 
   it("offline menu selects exactly one bundle per click and stays idle during Notes edits", async () => {
     const { client, clicks, dispatch } = inMemory();

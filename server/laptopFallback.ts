@@ -401,6 +401,9 @@ function readJsonObject(req: http.IncomingMessage, maxBytes = MAX_BODY_BYTES): P
       } catch { reject(new RegistryError(400, "body must be JSON")); }
     });
     req.on("error", fail);
+    req.on("close", () => {
+      if (!settled) fail(new RegistryError(400, "incomplete request body"));
+    });
   });
 }
 
@@ -558,6 +561,22 @@ async function assertNotUnboundHistoryTarget(real: string, canonicalRoot: string
   }
 }
 
+// A disconnected client does not cancel rename. Track accepted writes by map
+// path, including two project IDs or handler instances that share the same file.
+const pendingMapWrites = new Map<string, Set<Promise<void>>>();
+function beginMapWrite(file: string): () => void {
+  const pending = pendingMapWrites.get(file) ?? new Set<Promise<void>>();
+  let finish!: () => void;
+  const done = new Promise<void>(resolve => { finish = resolve; });
+  pending.add(done);
+  pendingMapWrites.set(file, pending);
+  return () => {
+    pending.delete(done);
+    if (!pending.size) pendingMapWrites.delete(file);
+    finish();
+  };
+}
+
 /** Isolated loopback HTTP handler for Phase 5 sealed-registry laptop fallback. */
 export function createLaptopFallbackHandler(
   options: LaptopFallbackHandlerOptions,
@@ -611,8 +630,7 @@ export function createLaptopFallbackHandler(
     if (requireFolder) assertRootIdentitySync(entry.root, entry.rootIdentity);
   };
 
-  const resolveProject = async (projectId: string, shownRoot: unknown): Promise<LaptopFallbackProjectEntry> => {
-    const entry = lookupEntry(projectId);
+  const resolveProject = async (entry: LaptopFallbackProjectEntry, shownRoot: unknown): Promise<LaptopFallbackProjectEntry> => {
     if (typeof shownRoot !== "string") throw new RegistryError(400, "root must be the project folder that the page shows");
     if (shownRoot !== entry.root) throw new RegistryError(409, "stale project root: the trusted project binding changed. Nothing was changed");
     await assertRootIdentity(entry.root, entry.rootIdentity);
@@ -704,6 +722,7 @@ export function createLaptopFallbackHandler(
       return sendJson(res, 503, { error: "legacy registry is no longer sealed; fallback stopped serving", code: "legacy_registry_unsealed" });
     }
 
+    let finishWrite: (() => void) | undefined;
     try {
       if (url.pathname === "/api/fallback/health") {
         if (method !== "GET") return sendJson(res, 405, { error: "method not allowed" }, { allow: "GET" });
@@ -733,6 +752,13 @@ export function createLaptopFallbackHandler(
         if (sub === "") {
           if (method !== "GET") return sendJson(res, 405, { error: "method not allowed" }, { allow: "GET" });
           const entry = lookupEntry(projectId);
+          // A reconnect must not mistake a pre-rename revision for a failed save.
+          const pending = pendingMapWrites.get(entry.notePath);
+          if (pending) {
+            await Promise.all(pending);
+            assertIdenticalSeal(sealed);
+            assertCurrentBinding(entry, false);
+          }
           const view = await viewProject(entry);
           assertIdenticalSeal(sealed);
           // An unavailable view can describe a missing folder, but only for the same binding.
@@ -742,9 +768,13 @@ export function createLaptopFallbackHandler(
         if (sub === "/map") {
           if (method !== "PUT") return sendJson(res, 405, { error: "method not allowed" }, { allow: "PUT" });
           if (platform !== "darwin") throw new RegistryError(501, "a map can be saved only when the Agent Manager runs on a Mac");
+          // Register before the first await and keep this binding through completion.
+          const bound = lookupEntry(projectId);
+          finishWrite = beginMapWrite(bound.notePath);
           const body = await readJsonObject(req, MAX_MAP_BYTES * 2);
           assertIdenticalSeal(sealed);
-          const entry = await resolveProject(projectId, body.root);
+          assertCurrentBinding(bound, false);
+          const entry = await resolveProject(bound, body.root);
           const noteFile = await verifyNoteLocation(entry.notePath, entry.root, realHome);
           assertIdenticalSeal(sealed);
           const saved = await saveMapGuarded(noteFile, body.revision, body.map, lockWaitMs, {
@@ -796,7 +826,7 @@ export function createLaptopFallbackHandler(
         }
         if (sub === "/source") {
           if (method !== "GET") return sendJson(res, 405, { error: "method not allowed" }, { allow: "GET" });
-          const entry = await resolveProject(projectId, url.searchParams.get("root") ?? undefined);
+          const entry = await resolveProject(lookupEntry(projectId), url.searchParams.get("root") ?? undefined);
           const real = await resolveSourceRealPath(entry, url.searchParams.get("path"), url.searchParams.get("from"));
           const src = await readSource(entry.root, real);
           assertIdenticalSeal(sealed);
@@ -808,7 +838,7 @@ export function createLaptopFallbackHandler(
           if (platform !== "darwin") throw new RegistryError(501, "files can be opened only when the Agent Manager runs on a Mac");
           const body = await readJsonObject(req);
           assertIdenticalSeal(sealed);
-          const entry = await resolveProject(projectId, body.root);
+          const entry = await resolveProject(lookupEntry(projectId), body.root);
           const real = await resolveSourceRealPath(entry, body.path, body.from);
           assertIdenticalSeal(sealed);
           // Re-verify the identical seal, directory identity, and unchanged real destination right before invoking open.
@@ -847,6 +877,8 @@ export function createLaptopFallbackHandler(
         console.error("laptop fallback route failed:", (err as NodeJS.ErrnoException).code ?? (err as Error).name);
         sendJson(res, 500, { error: "the project could not be read or saved" });
       }
+    } finally {
+      finishWrite?.();
     }
   };
 }
