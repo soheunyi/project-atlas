@@ -25,16 +25,17 @@ const laptop = copies.receiver(machine, () => allowed, boundary); // writing. nu
 
 | Call | What it does |
 |---|---|
-| `head(project)` | The version here, the number of accepted deliveries and what is held back |
-| `put(project, sha256, text)` | Checks one text and keeps it **in memory** |
-| `deliver(...)` with `copy` | Replaces the whole copy in one transaction, or changes nothing |
+| `head(project)` | The stored version, the `checks` counter and what is held back |
+| `put(project, sha256, text)` | Checks one text and keeps it **in memory** for this machine and project |
+| `deliver(...)` with `copy` | Replaces the whole copy in one transaction. If texts are missing, keeps the last complete copy and warns that a newer one is incomplete |
 | `deliver(...)` with `off` | Deletes the copy and keeps its number, so that an older one cannot return |
 | `deliver(...)` with `check` | Says that this version is still the newest, or why a newer one cannot come |
 
 - **The boundary** is the reviewed check. `read()` must check the form and compare the digest of a copy with its content. `cleared()` must refuse a text that may not be on the Hub. The store trusts both. Without a boundary there is no receiver. Do not pass one that accepts everything.
 - **Answers:** `accepted`, `duplicate` (a repeat, which does not count as news), `stale` (read the head and the user's choice again, and never only change the base), `incomplete` with the hashes that are missing, and `wrong-source`.
-- Texts of the present copy need not be sent again. This works only inside one project.
-- Texts wait for ten minutes after the last one, and at most 256 MB in total. After a restart, the laptop sends them again. So the file never has a text without its copy.
+- Each accepted delivery advances `checks`. Once a project has a stored head, each incomplete attempt also advances it, preserving the time of the first gap. A delayed `check` with an older `after` cannot clear the warning. Read the head again and use its `checks` value as `after` for a fresh check.
+- The laptop can reuse texts from the same project's stored copy. Before publishing, the Hub checks both waiting and reused texts against the current `cleared()` rule.
+- Texts wait for ten minutes after the last upload from the same machine for the same project, with a 256 MiB limit across all waiting texts. A duplicate delivery leaves the next copy's waiting texts intact. After a restart, the laptop sends them again.
 
 ## When the user turns a copy off
 
