@@ -13,7 +13,7 @@ const NOW = new Date(2031, 4, 20, 15, 0).getTime();
 type Project = { title: string; version: string; grant: string | null };
 
 /** A Hub in memory that names a grant in each answer about a project. `hold` keeps answers back, as they were when asked. */
-async function setup(first: Partial<Record<string, Partial<Project>>> = {}) {
+async function setup(first: Partial<Record<string, Partial<Project>>> = {}, start = true) {
   const base: Record<string, Project> = {
     [A]: { title: "Tides", version: "v1", grant: G1 }, [B]: { title: "Ovens", version: "w1", grant: G1 }, [C]: { title: "Kites", version: "x1", grant: G1 },
   };
@@ -49,7 +49,7 @@ async function setup(first: Partial<Record<string, Partial<Project>>> = {}) {
     if (hold.has(path)) await new Promise<void>((go) => held.push({ path, go }));
     return res;
   });
-  await reader.start();
+  if (start) await reader.start();
   const text = (id: string) => {
     const item = reader.get().items[id];
     return item?.state === "ready" ? item.text : item?.state;
@@ -280,6 +280,96 @@ describe("a late answer", () => {
     await late;
     expect(reader.get()).toMatchObject({ chosen: A, names: { [A]: "Tides", [B]: "Kilns", [C]: "Kites" } });
     expect(all()).not.toContain("Ovens");
+  });
+});
+
+describe("the newest look at the Hub", () => {
+  it("replaces the first overview, which was asked before the access changed", async () => {
+    const { hub, reader, asked, held, hold, all } = await setup({}, false);
+    hold.add(`/${A}`);
+    const starting = reader.start();
+    await settle();
+    regrant(hub, A, G2, { title: "Harbours" });
+    const checking = reader.check();
+    await settle();
+    expect(asked.filter((p) => p === `/${A}`)).toHaveLength(2);
+    held[0]!.go();
+    await starting;
+    expect(reader.get()).toMatchObject({ phase: "ready", view: null, blank: "loading", names: {} });
+    held[1]!.go();
+    await checking;
+    expect(reader.get()).toMatchObject({ busy: false, view: { overview: { title: "Harbours" } }, names: { [A]: "Harbours", [B]: "Ovens", [C]: "Kites" } });
+    expect(all()).not.toContain("Tides");
+    // Each title was asked for once.
+    expect(asked.filter((p) => p === `/${B}` || p === `/${C}`)).toEqual([`/${B}`, `/${C}`]);
+  });
+
+  it.each([["in the order of the questions", [0, 1]], ["the other way round", [1, 0]]])("wins over an earlier one with a grant in between, %s", async (_order, order) => {
+    const { hub, reader, held, hold, text, all } = await setup();
+    await reader.open("current");
+    const seen: string[] = [];
+    reader.subscribe(() => seen.push(all()));
+    hold.add(`/${A}`);
+    regrant(hub, A, G2, { title: "Harbours", version: "v2" });
+    const first = reader.check();
+    await settle();
+    regrant(hub, A, G3, { title: "Lagoons", version: "v3" });
+    const second = reader.check();
+    await settle();
+    for (const i of order) {
+      held[i]!.go();
+      await settle();
+    }
+    await Promise.all([first, second]);
+    expect(reader.get()).toMatchObject({ newer: false, view: { version: '"v3"', overview: { title: "Lagoons" } }, names: { [A]: "Lagoons", [B]: "Ovens", [C]: "Kites" } });
+    expect(seen.join()).not.toContain("Harbours");
+    await reader.open("current");
+    expect(text("current")).toBe("current of Lagoons under 3");
+  });
+
+  it("still takes the newer copy that the user had asked for", async () => {
+    const { hub, reader, held, hold } = await setup();
+    regrant(hub, A, G1, { version: "v2" });
+    await reader.check();
+    hold.add(`/${A}`);
+    const taking = reader.refresh();
+    const checking = reader.check();
+    await settle();
+    for (const h of held) h.go();
+    await Promise.all([taking, checking]);
+    expect(reader.get()).toMatchObject({ newer: false, busy: false, view: { version: '"v2"' } });
+  });
+
+  it("goes on when a text shows a grant in between", async () => {
+    const { hub, reader, held, hold, all } = await setup();
+    await reader.open("current");
+    hold.add(`/${A}/items/note-1`).add(`/${A}`);
+    regrant(hub, A, G2, { title: "Harbours" });
+    const late = reader.open("note-1");
+    await settle();
+    regrant(hub, A, G3, { title: "Lagoons" });
+    const checking = reader.check();
+    await settle();
+    held[0]!.go();
+    await late;
+    expect(reader.get()).toMatchObject({ view: null, items: {} });
+    expect(all()).not.toMatch(/Tides|Harbours/);
+    held[1]!.go();
+    await checking;
+    expect(reader.get()).toMatchObject({ blank: null, items: {}, view: { overview: { title: "Lagoons" } } });
+  });
+
+  it("ends a late one when access is lost", async () => {
+    const { hub, reader, held, hold } = await setup();
+    hold.add(`/${A}`);
+    const late = reader.check();
+    await settle();
+    hold.clear();
+    hub.refused.add(A);
+    await reader.check();
+    held[0]!.go();
+    await late;
+    expect(reader.get()).toMatchObject({ phase: "ended", why: "access", view: null, names: {} });
   });
 });
 

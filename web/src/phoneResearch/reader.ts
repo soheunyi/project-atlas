@@ -63,8 +63,10 @@ export function createReader(ask: typeof fetch = (...args) => fetch(...args)) {
   };
   /** Ends with the access. */
   const life = new AbortController();
-  /** Ends when another project, or another copy of it, comes on the screen. */
+  /** For the texts. Ends when another project, or another copy of it, comes on the screen. */
   let turn = new AbortController();
+  /** For the overview. Ends with the next look, because only the newest one surely came after a change of access. */
+  let looking = new AbortController();
   /** Ends when the titles on their way could belong to an earlier grant. Whoever ends it looks for them again. */
   let naming = new AbortController();
   /** Projects whose title is not known, or has to be confirmed. */
@@ -106,13 +108,14 @@ export function createReader(ask: typeof fetch = (...args) => fetch(...args)) {
   const end = (why: "sign-in" | "access") => {
     life.abort();
     turn.abort();
+    looking.abort();
     naming.abort();
     grants.clear();
     set({ ...EMPTY, phase: "ended", why });
   };
   const nextTurn = () => {
     turn.abort();
-    return (turn = new AbortController()).signal;
+    turn = new AbortController();
   };
   /**
    * False if what was loaded does not belong to the grant of this answer. Then all of it is gone, with the titles of the
@@ -139,19 +142,27 @@ export function createReader(ask: typeof fetch = (...args) => fetch(...args)) {
     return overview && answer.version && VERSION.test(answer.version) ? { version: answer.version, overview } : null;
   };
 
-  /** Asks for the overview. `take` puts a newer copy on the screen. Without it, the newer copy is only offered. */
-  async function look(take: boolean): Promise<void> {
+  /**
+   * Asks for the overview. `take` puts a newer copy on the screen. Without it, the newer copy is only offered. Takes the
+   * place of a look that is still on its way. False if that happened to this one, or if the access is gone.
+   */
+  async function look(take: boolean): Promise<boolean> {
     const project = state.chosen;
-    if (state.phase !== "ready" || project === null || state.busy) return;
-    const { signal } = turn;
+    if (state.phase !== "ready" || project === null) return false;
+    looking.abort();
+    const { signal } = (looking = new AbortController());
     if (!state.view) set({ blank: "loading" });
     set({ busy: take });
     const answer = await get(`/${project}`, signal);
-    if (signal.aborted || answer.kind === "stopped") return;
-    if (answer.kind === "sign-in" || answer.kind === "access") return end(answer.kind);
+    if (signal.aborted || answer.kind === "stopped") return false;
+    if (answer.kind === "sign-in" || answer.kind === "access") {
+      end(answer.kind);
+      return false;
+    }
     if (judged(answer)) sameGrant(project, answer.grant);
     arrived(answer, project, take);
     if (judged(answer) && naming.signal.aborted) await nameOthers();
+    return true;
   }
 
   /** Puts the answer about the chosen project on the screen. */
@@ -219,8 +230,7 @@ export function createReader(ask: typeof fetch = (...args) => fetch(...args)) {
       if (!Array.isArray(projects) || !projects.every((p) => typeof p === "string" && PROJECT.test(p))) return set({ phase: "failed" });
       for (const p of projects) due.add(p);
       set({ phase: "ready", projects, chosen: projects[0] ?? null });
-      await look(true);
-      if (naming.signal.aborted) await nameOthers();
+      if (await look(true) && naming.signal.aborted) await nameOthers();
     },
     async choose(project: string): Promise<void> {
       if (state.phase !== "ready" || project === state.chosen || !state.projects.includes(project)) return;
@@ -230,12 +240,15 @@ export function createReader(ask: typeof fetch = (...args) => fetch(...args)) {
       await look(true);
     },
     /** Shows the newest copy. */
-    refresh: () => look(true),
+    async refresh(): Promise<void> {
+      if (!state.busy) await look(true);
+    },
     /** Looks if there is a newer copy, and if the titles still belong to this phone. A newer copy is only offered. */
     async check(): Promise<void> {
       naming.abort();
       for (const p of state.projects) if (p !== state.chosen) due.add(p);
-      await look(false);
+      // A copy that the user already asked for is still taken.
+      await look(state.busy);
     },
     /** Loads one text of the copy on the screen. */
     async open(id: string): Promise<void> {

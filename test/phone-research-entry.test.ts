@@ -25,7 +25,7 @@ afterEach(async () => {
   for (const fn of cleanup.splice(0).reverse()) await fn();
 });
 
-async function setup() {
+async function setup(start = true) {
   const dir = mkdtempSync(path.join(tmpdir(), "atlas-reader-"));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const registry = new Registry(path.join(dir, "registry.db"), { cacheFile: ":memory:" });
@@ -61,8 +61,8 @@ async function setup() {
   cleanup.push(() => { server.closeAllConnections(); server.close(); });
   const { port } = server.address() as { port: number };
 
-  const way = { offline: false, dropsVersion: false };
-  const statuses: number[] = [];
+  const way = { offline: false, dropsVersion: false, slow: false };
+  const statuses: number[] = [], held: (() => void)[] = [];
   const reader = createReader((input, init = {}) => new Promise((resolve, reject) => {
     if (way.offline) return reject(new TypeError("offline"));
     const pinned = way.dropsVersion ? null : new Headers(init.headers).get("if-match");
@@ -74,7 +74,9 @@ async function setup() {
       res.setEncoding("utf8").on("data", (part) => { text += part; });
       res.on("end", () => {
         statuses.push(res.statusCode!);
-        resolve(new Response(text, { status: res.statusCode!, headers: res.headers as Record<string, string> }));
+        const arrive = () => resolve(new Response(text, { status: res.statusCode!, headers: res.headers as Record<string, string> }));
+        if (way.slow && /projects\/[^/]+$/.test(String(input))) held.push(arrive);
+        else arrive();
       });
     }).on("error", reject);
   }));
@@ -84,11 +86,12 @@ async function setup() {
     Object.assign(copies.get(id)!, { epoch: randomUUID(), ...more });
     allow(id);
   };
+  if (!start) return { reader, ids, copies, again, way, statuses, held };
   await reader.start();
   await reader.open(CURRENT);
   expect(reader.get().items[CURRENT]).toEqual({ state: "ready", text: "current of Tides" });
   expect(reader.get().names).toEqual({ [ids[0]]: "Tides", [ids[1]]: "Ovens" });
-  return { reader, ids, copies, again, way, statuses };
+  return { reader, ids, copies, again, way, statuses, held };
 }
 
 it.each([["a newer copy", { version: "v2", title: "Harbours" }], ["the same copy", {}]])("drops the old texts when the phone is back, with %s", async (_what, more) => {
@@ -131,4 +134,39 @@ it("drops the old title of another project when the phone is back", async () => 
   again(ids[1], { title: "Kilns" });
   await reader.check();
   expect(reader.get()).toMatchObject({ names: { [ids[0]]: "Tides", [ids[1]]: "Kilns" }, items: { [CURRENT]: { state: "ready" } } });
+});
+
+it("does not show a first overview from before the access ended and came back", async () => {
+  const { reader, ids, again, way, held } = await setup(false);
+  way.slow = true;
+  const starting = reader.start();
+  await expect.poll(() => held.length).toBe(1);
+  again(ids[0], { title: "Harbours" });
+  const checking = reader.check();
+  await expect.poll(() => held.length).toBe(2);
+  way.slow = false;
+  held[0]!();
+  await starting;
+  expect(reader.get()).toMatchObject({ view: null, names: {} });
+  held[1]!();
+  await checking;
+  expect(reader.get()).toMatchObject({ view: { overview: { title: "Harbours" } }, names: { [ids[0]]: "Harbours", [ids[1]]: "Ovens" } });
+});
+
+it("shows the newest of two slow overviews after two new grants", async () => {
+  const { reader, ids, again, way, held } = await setup();
+  way.slow = true;
+  again(ids[0], { title: "Harbours", version: "v2" });
+  const first = reader.check();
+  await expect.poll(() => held.length).toBe(1);
+  again(ids[0], { title: "Lagoons", version: "v3" });
+  const second = reader.check();
+  await expect.poll(() => held.length).toBe(2);
+  way.slow = false;
+  held[0]!();
+  await first;
+  expect(JSON.stringify(reader.get())).not.toContain("Harbours");
+  held[1]!();
+  await second;
+  expect(reader.get()).toMatchObject({ newer: false, items: {}, view: { version: '"v3"', overview: { title: "Lagoons" } } });
 });

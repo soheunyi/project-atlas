@@ -78,6 +78,7 @@ default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-
 | 412 | What is on the screen stays. Texts that were not loaded wait. The page offers the newer copy, and only the user changes to it. |
 | The newer copy is shown | All texts of the old one are dropped. Those that are open are loaded again. |
 | The page comes back to the front | It asks for the overview once, and then once for each other project to confirm its title. A newer copy is offered, not put in. There is no timer, because each request locks the registry for a moment. |
+| It comes back while an overview is still on its way | The earlier request is given up, also during the first load, and its late answer is ignored. That answer can be from before a change of access. |
 | An overview names another grant | All texts and titles that were loaded before are dropped, for every project. The copy of this answer is shown, and the other titles are asked for again. |
 | A text, or the refusal of one (404, 412, 428), names another grant | The same is dropped, and the text is not shown. The user opens the project again with a button, so a server that is not consistent cannot start an endless loop. |
 | An answer about another project names another grant | Its old title is dropped. |
