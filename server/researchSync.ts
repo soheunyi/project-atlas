@@ -154,17 +154,20 @@ export function openResearchSync({ directory, storePin, home, bindings, onPendin
     checkOpen();
     const mine = ++request;
     let next;
+    let partial = false;
     try {
       // Apply a synchronous snapshot before the next mutation can reattach the same
       // folder. Only asynchronous providers need to yield and guard against late results.
-      const input = bindings();
+      let input = bindings();
       if ("then" in input) {
         // Until the snapshot arrives, the last selection cannot authorize a
         // checked read or a late reply. Committed revocations can still drain.
         awaitingInventory = true;
         for (const id of [...sending.keys()]) cancel(id);
-        next = inventory(await input, home);
-      } else next = inventory(input, home);
+        input = await input;
+      }
+      partial = input.state === "partial";
+      next = inventory(input, home);
     } catch {
       next = null;
     }
@@ -173,6 +176,9 @@ export function openResearchSync({ directory, storePin, home, bindings, onPendin
     awaitingInventory = false;
     try {
       if (!next || !queue.reconcile(next.source, next.hash, next.fingerprints, id => rootIdentity(next.roots.get(id)!.root))) {
+        // After a restart, a partial roster can omit a previously confirmed
+        // disconnect. Retry only transitions already observed by the queue.
+        if (partial) queue.retryStaged();
         pause();
         return false;
       }

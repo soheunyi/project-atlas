@@ -5,19 +5,32 @@ import type { DatabaseSync } from "node:sqlite";
 import type { AtlasLink } from "../shared/projectAtlas.ts";
 import { RegistryError } from "./registryError.ts";
 
-const hasTables = (db: DatabaseSync): boolean =>
-  db.prepare("select 1 from sqlite_master where type = 'table' and name = 'atlas_note_links'").get() !== undefined;
+const hasTable = (db: DatabaseSync, name: "atlas_projects" | "atlas_note_links"): boolean =>
+  db.prepare("select 1 from main.sqlite_schema where type = 'table' and name = ?").get(name) !== undefined;
+
+function hasProjects(db: DatabaseSync) {
+  if (hasTable(db, "atlas_projects")) return true;
+  if (hasTable(db, "atlas_note_links")) throw new RegistryError(500, "the project selection table is missing");
+  return false;
+}
+
+function removeSelection(db: DatabaseSync, workstreamId: string) {
+  if (!hasProjects(db)) return;
+  db.prepare("delete from main.atlas_projects where workstream_id = ?").run(workstreamId);
+  if (db.prepare("select 1 from main.atlas_projects where workstream_id = ?").get(workstreamId)) {
+    throw new RegistryError(500, "the project could not be disconnected");
+  }
+}
 
 /** Called inside Registry.deleteWorkstream's transaction. */
 export function deleteWorkstreamAtlas(db: DatabaseSync, workstreamId: string): void {
-  if (!hasTables(db)) return;
-  db.prepare("delete from atlas_note_links where workstream_id = ?").run(workstreamId);
-  db.prepare("delete from atlas_projects where workstream_id = ?").run(workstreamId);
+  if (hasTable(db, "atlas_note_links")) db.prepare("delete from atlas_note_links where workstream_id = ?").run(workstreamId);
+  removeSelection(db, workstreamId);
 }
 
 /** Called inside Registry.deleteIdea's transaction. */
 export function deleteIdeaAtlasLinks(db: DatabaseSync, ideaId: string): void {
-  if (hasTables(db)) db.prepare("delete from atlas_note_links where place = ?").run(ideaId);
+  if (hasTable(db, "atlas_note_links")) db.prepare("delete from atlas_note_links where place = ?").run(ideaId);
 }
 
 export type BindingEvent = "close" | { kind: "choose" | "forget" | "delete"; projectId: string };
@@ -67,8 +80,8 @@ export class AtlasStore {
 
   project(workstreamId: string): string | null {
     this.needWorkstream(workstreamId);
-    if (!hasTables(this.db)) return null;
-    const row = this.db.prepare("select root from atlas_projects where workstream_id = ?").get(workstreamId);
+    if (!hasProjects(this.db)) return null;
+    const row = this.db.prepare("select root from main.atlas_projects where workstream_id = ?").get(workstreamId);
     return (row?.root as string | undefined) ?? null;
   }
 
@@ -87,7 +100,7 @@ export class AtlasStore {
   /** Its links stay, so choosing the same folder again brings them back. */
   forget(workstreamId: string): void {
     this.needWorkstream(workstreamId);
-    if (hasTables(this.db)) this.db.prepare("delete from atlas_projects where workstream_id = ?").run(workstreamId);
+    removeSelection(this.db, workstreamId);
     this.notifyBindings({ kind: "forget", projectId: workstreamId });
   }
 
@@ -96,7 +109,7 @@ export class AtlasStore {
    * in the Research Manager app can bring the note back.
    */
   links(workstreamId: string, root: string, noteIds: ReadonlySet<string>): AtlasLink[] {
-    if (!hasTables(this.db)) return [];
+    if (!hasTable(this.db, "atlas_note_links")) return [];
     const rows = this.db
       .prepare(
         `select note_id, place from atlas_note_links

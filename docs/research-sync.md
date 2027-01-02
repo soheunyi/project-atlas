@@ -20,6 +20,10 @@ The first complete inventory on each start and each changed selection advance th
 
 A committed choice pins the selected directory by device, inode and birth time. On partial startup, the host remembers each valid committed row even if another row is unusable. An unchanged row keeps its original pin, including a missing pin. The host retries failed binding events separately so another project can still withdraw. The watch, fresh capture and revalidation must agree with it. A replacement at the same path reports `incomplete` until the original returns or the user makes a new committed choice. If the initial choice cannot be pinned, reselect explicitly. Restarting or toggling sync retains the pin.
 
+The private queue saves each changed selection before updating bindings and tickets. It keeps only the project ID, selection fingerprint and directory identity for this step. A pending transition retires the old generation even if a later choice restores the same values. A failed binding or ticket write leaves the transition available after restart. Opening a verified version 2 queue adds this table and advances the private schema to version 3. The registry schema stays unchanged.
+
+If the private store cannot even save the transition, the running host keeps the observation in memory, pauses content and retries on refresh or close. Restore write access and successfully refresh before stopping. A crash before any durable write can lose that observation. A disconnect removes the project selection independently of the note links. If the selection cannot be removed, the request fails.
+
 Forward laptop sleep, wake and connector recovery to `host.sleep()`, `await host.wake()` and `await host.reconnect()`. These hooks cancel stale attempts. New observations and acknowledged revocations schedule delivery locally. A lost reply can be retried on reconnect. Close the host before cutover. Closing the borrowed registry also closes the host. Closing the host alone never closes the registry. The host does not open a suspended profile or start in fallback mode.
 
 ## Laptop responsibilities

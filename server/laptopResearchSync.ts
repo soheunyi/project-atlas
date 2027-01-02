@@ -85,6 +85,7 @@ export async function startLaptopResearchSync(options: LaptopSyncOptions) {
         // Retry only this project. Another committed opt-out must still
         // reach its own transaction, even if this one keeps failing.
         event.deferred = true;
+        lastSelection = undefined; // The staged transition may commit during partial recovery.
       }
     }
   }
@@ -102,7 +103,7 @@ export async function startLaptopResearchSync(options: LaptopSyncOptions) {
         if (changes.has(project.projectId)) continue;
         try {
           if (sync.remember(project)) lastSelection = undefined;
-        } catch { /* Still partial. Retry on the next refresh. */ }
+        } catch { lastSelection = undefined; }
       }
       return { state: "partial" };
     }

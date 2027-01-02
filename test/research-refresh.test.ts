@@ -17,6 +17,11 @@ const kinds = (id: string) => sent(id).map(w => w.kind);
 const wait = <T>(fn: () => T) => expect.poll(fn, { timeout: 2_000, interval: 15 });
 const start = async () => (await startLaptopResearchSync({ enabled: true, home, directory, storePin, registry, deliver }))!;
 
+function queueSQL(sql: string) {
+  const db = new DatabaseSync(join(directory, "research-sync.db"));
+  try { db.exec(sql); } finally { db.close(); }
+}
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>(done => { resolve = done; });
@@ -116,11 +121,9 @@ it.each(["orphan", "malformed", "invalid timestamp", "missing note table"])(
   });
 
 it.each(["forget", "delete"])("isolates a failed retirement from an unrelated committed %s", async action => {
-  const queue = new DatabaseSync(join(directory, "research-sync.db"));
-  queue.exec(`CREATE TRIGGER fail_first BEFORE INSERT ON pending
+  queueSQL(`CREATE TRIGGER fail_first BEFORE INSERT ON pending
     WHEN NEW.kind='revoke' AND NEW.projectId='${a}'
     BEGIN SELECT RAISE(ABORT,'simulated write failure'); END`);
-  queue.close();
   fs.mkdirSync(second);
   const host = await start();
   await wait(() => deliver.mock.calls.length).toBe(2);
@@ -136,10 +139,199 @@ it.each(["forget", "delete"])("isolates a failed retirement from an unrelated co
   expect(kinds(a)).toEqual([]);
   await wait(host.pending).toEqual([]);
   host.close();
-  const repaired = new DatabaseSync(join(directory, "research-sync.db"));
-  repaired.exec("DROP TRIGGER fail_first");
-  repaired.close();
+  queueSQL("DROP TRIGGER fail_first");
   await start();
   await wait(() => kinds(a)).toEqual(["revoke"]);
   expect(kinds(b)).toEqual(["revoke"]);
+});
+
+it.each(["complete", "partial"])("keeps the first pin after a failed %s startup write and restart", async mode => {
+  registry.atlas.forget(b);
+  const initial = await start();
+  await wait(() => kinds(a)).toEqual(["change"]);
+  await wait(initial.pending).toEqual([]);
+  initial.close();
+  registry.atlas.forget(a);
+  fs.mkdirSync(second);
+  registry.atlas.choose(b, second, 2);
+  if (mode === "partial") {
+    registry.getDatabase().prepare("INSERT INTO atlas_projects VALUES('orphan',?,3)").run(first);
+    queueSQL(`CREATE TRIGGER fail_write BEFORE INSERT ON bindings WHEN NEW.projectId='${b}'
+      BEGIN SELECT RAISE(ABORT,'failed first pin'); END`);
+  } else {
+    queueSQL(`CREATE TRIGGER fail_write BEFORE INSERT ON pending WHEN NEW.kind='revoke' AND NEW.projectId='${a}'
+      BEGIN SELECT RAISE(ABORT,'failed revoke'); END`);
+  }
+  const host = await start();
+  expect(host.status).toBe("paused");
+  fs.renameSync(second, second + ".original");
+  fs.mkdirSync(second);
+  expect(await host.refresh()).toBe(false);
+  expect(kinds(b)).toEqual([]);
+  registry.close();
+  queueSQL("DROP TRIGGER fail_write");
+  registry = open();
+  registry.getDatabase().exec("DELETE FROM atlas_projects WHERE workstream_id='orphan'");
+  expect((await start()).status).toBe("ready");
+  await wait(() => kinds(b).length).toBe(1);
+  expect(kinds(b)).toEqual(["incomplete"]);
+  expect(kinds(a)).toEqual(["change", "revoke"]);
+  registry.atlas.choose(b, second, 4);
+  await wait(() => kinds(b)).toEqual(["incomplete", "revoke", "change"]);
+});
+
+it("disconnects with missing note links and never resurrects the selection on repair", async () => {
+  registry.atlas.setLink(a, first, "note", a, true);
+  const host = await start();
+  await wait(() => deliver.mock.calls.length).toBe(2);
+  await wait(host.pending).toEqual([]);
+  const db = registry.getDatabase();
+  db.exec("ALTER TABLE atlas_note_links RENAME TO saved");
+  registry.atlas.forget(a);
+  expect(db.prepare("SELECT 1 FROM atlas_projects WHERE workstream_id=?").get(a)).toBeUndefined();
+  await wait(() => kinds(a)).toEqual(["change", "revoke"]);
+  expect(sent(a)[1]!.generation).toBe(sent(a)[0]!.generation);
+  expect(host.status).toBe("paused");
+  db.exec("ALTER TABLE saved RENAME TO atlas_note_links");
+  expect(await host.refresh()).toBe(true);
+  expect(registry.atlas.project(a)).toBeNull();
+  registry.atlas.choose(a, first, 2);
+  await wait(() => kinds(a)).toEqual(["change", "revoke", "change"]);
+  expect(registry.atlas.links(a, first, new Set(["note"]))).toEqual([{ noteId: "note", place: a }]);
+});
+
+it.each(["retry", "restart"])("preserves a failed revoke across identical reselection and %s", async mode => {
+  queueSQL(`CREATE TRIGGER fail_revoke BEFORE INSERT ON pending
+    WHEN NEW.projectId='${a}' AND NEW.kind='revoke' AND (SELECT enabled FROM bindings WHERE projectId='${b}')=1
+    BEGIN SELECT RAISE(ABORT,'failed revoke'); END`);
+  const host = await start();
+  await wait(() => deliver.mock.calls.length).toBe(2);
+  await wait(host.pending).toEqual([]);
+  const original = sent(a)[0]!.generation;
+  deliver.mockClear();
+  registry.atlas.forget(a);
+  registry.atlas.choose(a, first, 1);
+  if (mode === "restart") {
+    registry.close();
+    queueSQL("DROP TRIGGER fail_revoke");
+    registry = open();
+    await start();
+  } else {
+    host.setEnabled(b, false); // Release the synthetic fault without closing the queue.
+    expect(await host.refresh()).toBe(true);
+  }
+  await wait(() => kinds(a).length).toBeGreaterThan(0);
+  expect(sent(a)[0]).toMatchObject({ kind: "revoke", generation: original });
+  await wait(() => kinds(a)).toEqual(["revoke", "change"]);
+  expect(sent(a)[1]!.generation).not.toBe(original);
+});
+
+it("reports a failed disconnect when the selection table is unavailable or a delete is ignored", () => {
+  const db = registry.getDatabase();
+  const observed = vi.fn();
+  registry.atlas.observeBindings(observed);
+  db.exec("ALTER TABLE atlas_projects RENAME TO saved");
+  expect(() => registry.atlas.forget(a)).toThrow();
+  db.exec("ALTER TABLE saved RENAME TO atlas_projects; ALTER TABLE atlas_note_links RENAME TO saved");
+  expect(registry.atlas.project(a)).toBe(first);
+  db.exec("CREATE TRIGGER ignore_delete BEFORE DELETE ON atlas_projects BEGIN SELECT RAISE(IGNORE); END");
+  expect(() => registry.atlas.forget(a)).toThrow();
+  expect(registry.atlas.project(a)).toBe(first);
+  expect(observed).not.toHaveBeenCalled();
+});
+
+it("retries a committed forget after restart even with an unavailable selection table", async () => {
+  queueSQL(`CREATE TRIGGER fail_revoke BEFORE INSERT ON pending WHEN NEW.kind='revoke'
+    BEGIN SELECT RAISE(ABORT,'failed revoke'); END`);
+  const host = await start();
+  await wait(() => deliver.mock.calls.length).toBe(2);
+  await wait(host.pending).toEqual([]);
+  registry.atlas.forget(a);
+  registry.close();
+  queueSQL("DROP TRIGGER fail_revoke");
+  registry = open();
+  registry.getDatabase().exec("ALTER TABLE atlas_projects RENAME TO saved");
+  const resumed = await start();
+  expect(resumed.status).toBe("paused");
+  await wait(() => kinds(a)).toEqual(["change", "revoke"]);
+  expect(sent(a)[1]!.generation).toBe(sent(a)[0]!.generation);
+  expect(kinds(b)).toEqual(["incomplete"]);
+  registry.getDatabase().exec("ALTER TABLE saved RENAME TO atlas_projects");
+  expect(await resumed.refresh()).toBe(true);
+  await wait(() => kinds(b)).toEqual(["incomplete", "incomplete"]);
+  expect(kinds(a)).toEqual(["change", "revoke"]);
+});
+
+it("keeps a missing first pin in memory if even staging fails, then persists it on retry", async () => {
+  registry.atlas.forget(b);
+  const initial = await start();
+  await wait(() => kinds(a)).toEqual(["change"]);
+  await wait(initial.pending).toEqual([]);
+  initial.close();
+  registry.atlas.choose(b, second, 2);
+  queueSQL(`CREATE TRIGGER fail_stage BEFORE INSERT ON staged
+    WHEN NEW.projectId='${b}' AND (SELECT enabled FROM bindings WHERE projectId='${a}')=1
+    BEGIN SELECT RAISE(ABORT,'failed staging'); END`);
+  const host = await start();
+  expect(host.status).toBe("paused");
+  fs.mkdirSync(second);
+  host.setEnabled(a, false);
+  expect(await host.refresh()).toBe(true);
+  await wait(() => kinds(b)).toEqual(["incomplete"]);
+  host.close();
+  await start();
+  await wait(() => kinds(b)).toEqual(["incomplete", "incomplete"]);
+});
+
+it("opens a version 2 private queue without resetting the pin, preference or pending ticket", async () => {
+  registry.atlas.forget(b);
+  const host = await start();
+  await wait(() => kinds(a)).toEqual(["change"]);
+  await wait(host.pending).toEqual([]);
+  deliver.mockResolvedValue(null);
+  host.setEnabled(a, false);
+  await wait(() => kinds(a)).toEqual(["change", "revoke"]);
+  const before = host.pending();
+  host.close();
+  queueSQL("DROP TABLE staged; PRAGMA user_version=2");
+  deliver.mockClear();
+  const resumed = await start();
+  await wait(() => sent(a)).toEqual(before);
+  expect(resumed.pending()).toEqual(before);
+  deliver.mockImplementation(async work => work.ticket);
+  await resumed.reconnect();
+  await wait(resumed.pending).toEqual([]);
+  expect(kinds(a)).toEqual(["revoke", "revoke"]);
+});
+
+it("rejects a replay of the old inventory after a staged removal commits during partial recovery", async () => {
+  const selected: ResearchInventory = { state: "complete", sourceGeneration: 1, projects: [{ projectId: a, root: first }] };
+  const empty: ResearchInventory = { state: "complete", sourceGeneration: 2, projects: [] };
+  let inventory: ResearchInventory = selected;
+  const openSync = () => openResearchSync({ home, directory, storePin, bindings: () => inventory });
+  queueSQL(`CREATE TRIGGER fail_revoke BEFORE INSERT ON pending WHEN NEW.kind='revoke'
+    BEGIN SELECT RAISE(ABORT,'failed revoke'); END`);
+  let sync = openSync();
+  try {
+    expect(await sync.refresh()).toBe(true);
+    inventory = empty;
+    await expect(sync.refresh()).rejects.toThrow("failed revoke");
+  } finally {
+    sync.close();
+  }
+  queueSQL("DROP TRIGGER fail_revoke");
+  sync = openSync();
+  try {
+    inventory = { state: "partial" };
+    expect(await sync.refresh()).toBe(false);
+    expect(await sync.drain(deliver)).toBe(1);
+    expect(kinds(a)).toEqual(["revoke"]);
+    inventory = selected;
+    expect(await sync.refresh()).toBe(false);
+    inventory = empty;
+    expect(await sync.refresh()).toBe(true);
+    expect(sync.pending()).toEqual([]);
+  } finally {
+    sync.close();
+  }
 });
