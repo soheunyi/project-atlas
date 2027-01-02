@@ -69,7 +69,7 @@ export interface CopyHead {
   /** Hub clock: when this version came, and when the laptop last said that it is its newest. */
   receivedAt: number;
   confirmedAt: number;
-  /** Counts accepted deliveries, so that each check counts once and in order. */
+  /** Advances on each accepted delivery and incomplete attempt, so older checks cannot clear a newer gap. */
   checks: number;
   held: CopyHold[];
 }
@@ -124,6 +124,8 @@ interface Row {
 interface Body { title: string; copy: PhoneCopy; texts: string }
 interface Waiting { texts: Map<string, string>; bytes: number; timer: NodeJS.Timeout }
 
+// A project has no stored owner before its first complete delivery.
+const waitingKey = (source: string, project: string) => JSON.stringify([source, project]);
 const hash = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex");
 const listHash = (texts: readonly { id: string; sha256: string }[]): string =>
   hash(JSON.stringify(texts.map(({ id, sha256 }) => [id, sha256]).sort(([a], [b]) => (a! < b! ? -1 : 1))));
@@ -198,7 +200,7 @@ class CopyStore implements ResearchReadSource {
   }
 
   close(): void {
-    for (const project of [...this.waiting.keys()]) this.forget(project);
+    for (const key of [...this.waiting.keys()]) this.forget(key);
     this.db.close();
   }
 
@@ -238,22 +240,28 @@ class CopyStore implements ResearchReadSource {
     return body;
   }
 
+  // A text and its own hash can both be wrong. Read the version, full ID/hash list and requested text together.
+  private snapshot(project: string, id: string | null) {
+    return this.db.prepare(`SELECT copies.*, item.sha256, item.text,
+      (SELECT json_group_array(json_object('id', id, 'sha256', sha256)) FROM texts WHERE texts.project=copies.project) AS list
+      FROM copies LEFT JOIN texts AS item ON item.project=copies.project AND item.id=? WHERE copies.project=?`)
+      .get(id, project) as unknown as (Row & { list: string; sha256: string | null; text: string | null }) | undefined;
+  }
+
   overview(project: string): ResearchText | null {
-    // One statement, so that both parts are of the same moment.
-    const row = this.db.prepare(`SELECT *, (SELECT json_group_array(json_object('id', id, 'sha256', sha256)) FROM texts WHERE texts.project=copies.project) AS list
-      FROM copies WHERE project=?`).get(project) as unknown as (Row & { list: string }) | undefined;
+    const row = this.snapshot(project, null);
     if (!row || row.epoch === null) return null;
     const body = this.checked(row, JSON.parse(row.list));
     return { epoch: row.epoch, version: row.version!, json: JSON.stringify({ format: 1, project, title: body.title, copy: body.copy, sync: this.sync(row) }) };
   }
 
   item(project: string, version: string, id: string): ResearchText | "changed" | null {
-    const row = this.db.prepare("SELECT epoch, version, sha256, text FROM copies LEFT JOIN texts ON texts.project=copies.project AND texts.id=? WHERE copies.project=?")
-      .get(id, project) as unknown as { epoch: string | null; version: string; sha256: string | null; text: string } | undefined;
+    const row = this.snapshot(project, id);
     if (!row || row.epoch === null) return null;
     if (row.version !== version) return "changed";
+    this.checked(row, JSON.parse(row.list));
     if (row.sha256 === null) return null;
-    if (hash(row.text) !== row.sha256) throw new Error("A stored text is damaged");
+    if (row.text === null || hash(row.text) !== row.sha256) throw new Error("A stored text is damaged");
     return { epoch: row.epoch, version, json: JSON.stringify({ format: 1, id, text: row.text }) };
   }
 
@@ -280,26 +288,27 @@ class CopyStore implements ResearchReadSource {
   }
 
   /** Keeps a checked text in memory. */
-  wait(project: string, sha256: string, text: string): void {
+  wait(source: string, project: string, sha256: string, text: string): void {
+    const key = waitingKey(source, project);
     const size = Buffer.byteLength(text);
-    const entry = this.waiting.get(project) ?? { texts: new Map<string, string>(), bytes: 0, timer: setTimeout(() => this.forget(project), this.waitingMs).unref() };
+    const entry = this.waiting.get(key) ?? { texts: new Map<string, string>(), bytes: 0, timer: setTimeout(() => this.forget(key), this.waitingMs).unref() };
     if (!entry.texts.has(sha256)) {
       const all = [...this.waiting.values()].reduce((sum, w) => sum + w.bytes, 0);
       if (all + size > MAX_WAITING_BYTES || entry.texts.size >= MAX_TEXTS) throw new Error("Too many texts wait for their copy");
       entry.texts.set(sha256, text);
       entry.bytes += size;
     }
-    this.waiting.set(project, entry);
+    this.waiting.set(key, entry);
     entry.timer.refresh();
   }
 
-  private forget(project: string): void {
-    clearTimeout(this.waiting.get(project)?.timer);
-    this.waiting.delete(project);
+  private forget(key: string): void {
+    clearTimeout(this.waiting.get(key)?.timer);
+    this.waiting.delete(key);
   }
 
   /** Decides and stores in one transaction. */
-  apply(source: string, delivery: Delivery): CopyOutcome {
+  apply(source: string, delivery: Delivery, boundary: CopyBoundary): CopyOutcome {
     const { project } = delivery;
     const result = inTransaction(this.db, (): CopyOutcome => {
       const row = this.row(project);
@@ -322,17 +331,17 @@ class CopyStore implements ResearchReadSource {
         this.store(source, delivery, now, null);
         return { outcome: "accepted", head: this.head(project)! };
       }
-      return this.publish(source, delivery, row, now);
+      return this.publish(source, delivery, row, now, boundary);
     });
-    // After a copy, an answer that was lost, an opt-out or a hold, nothing that waits has a copy to go to.
-    if (result.outcome === "accepted" || result.outcome === "duplicate") this.forget(project);
+    // A duplicate can arrive after the sender has started staging the next copy.
+    if (result.outcome === "accepted") this.forget(waitingKey(source, project));
     return result;
   }
 
-  private publish(source: string, copy: Extract<Delivery, { kind: "copy" }>, row: Row | null, now: number): CopyOutcome {
+  private publish(source: string, copy: Extract<Delivery, { kind: "copy" }>, row: Row | null, now: number, boundary: CopyBoundary): CopyOutcome {
     const { project, texts } = copy;
     const old = new Map((this.db.prepare("SELECT id, sha256 FROM texts WHERE project=?").all(project) as unknown as { id: string; sha256: string }[]).map((t) => [t.id, t.sha256]));
-    const ready = this.waiting.get(project)?.texts;
+    const ready = this.waiting.get(waitingKey(source, project))?.texts;
     const stored = this.db.prepare("SELECT text FROM texts WHERE project=? AND sha256=?");
     const bodies = new Map<string, string>();
     const missing = new Set<string>();
@@ -342,11 +351,13 @@ class CopyStore implements ResearchReadSource {
       // A damaged text counts as missing, so that the laptop sends it again.
       if (text === undefined || (!bodies.has(sha256) && hash(text) !== sha256)) { missing.add(sha256); continue; }
       need(Buffer.byteLength(text) === bytes, "size of a text");
+      // A previous upload or stored copy may have passed a different clearance rule.
+      if (!bodies.has(sha256)) need(boundary.cleared(text), "text");
       bodies.set(sha256, text);
     }
     if (missing.size) {
-      // The laptop has something newer, and it is not here. Only the time of the gap is kept.
-      this.db.prepare("UPDATE copies SET behind_since=? WHERE project=? AND behind_since IS NULL").run(now, project);
+      // Keep the first gap time but invalidate any confirmation issued before this attempt.
+      this.db.prepare("UPDATE copies SET behind_since=COALESCE(behind_since,?), checks=checks+1 WHERE project=?").run(now, project);
       return { outcome: "incomplete", missing: [...missing] };
     }
 
@@ -409,14 +420,14 @@ function receiverOf(copies: CopyStore, sender: string, allowed: () => string | n
     put(project, sha256, text) {
       if (!uniqueId.test(project) || !mine(copies.head(project))) throw new Error("This machine may not send this project");
       need(Buffer.byteLength(text) <= MAX_TEXT_BYTES && hash(text) === sha256 && boundary.cleared(text), "text");
-      copies.wait(project, sha256, text);
+      copies.wait(sender, project, sha256, text);
     },
     deliver(raw) {
       if (!mine(null)) return { outcome: "wrong-source" };
       const delivery = boundary.read(raw);
       checkDelivery(delivery);
       need(delivery.kind !== "copy" || boundary.cleared(delivery.title), "title");
-      return copies.apply(sender, delivery);
+      return copies.apply(sender, delivery, boundary);
     },
   };
 }
