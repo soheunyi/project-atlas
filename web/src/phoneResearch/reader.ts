@@ -33,12 +33,13 @@ export interface ReaderState {
 type Grant = string | null;
 type Answer =
   | { kind: "ok"; json: unknown; version: string | null; grant: Grant }
-  | { kind: "none" | "changed" | "unreadable"; grant: Grant }
+  | { kind: "none" | "changed" | "unpinned" | "unreadable"; grant: Grant }
   | { kind: "sign-in" | "access" | "away" | "stopped" };
 /** An answer about a project that this phone may read. Only these have a grant to compare. */
 type Judged = Extract<Answer, { grant: Grant }>;
-const judged = (a: Answer): a is Judged => a.kind === "ok" || a.kind === "none" || a.kind === "changed" || a.kind === "unreadable";
-const KINDS: Record<number, "sign-in" | "access" | "none" | "changed"> = { 401: "sign-in", 403: "access", 404: "none", 412: "changed" };
+const judged = (a: Answer): a is Judged => "grant" in a;
+/** `unpinned`: the version got lost on the way. The Hub still says under which grant it refused. */
+const REFUSED: Record<number, "none" | "changed" | "unpinned"> = { 404: "none", 412: "changed", 428: "unpinned" };
 const ANSWER_MS = 20_000;
 // One strong version. A weak one could stand for another copy, so nothing can be asked with it.
 const VERSION = /^"[\w.-]{1,128}"$/;
@@ -84,8 +85,10 @@ export function createReader(ask: typeof fetch = (...args) => fetch(...args)) {
       });
       const text = res.ok ? await res.text() : "";
       if (signal.aborted) return { kind: "stopped" };
-      const grant = grantOf(res);
-      if (!res.ok) return { kind: KINDS[res.status] ?? "away", grant };
+      if (res.status === 401 || res.status === 403) return { kind: res.status === 401 ? "sign-in" : "access" };
+      const grant = grantOf(res), refused = REFUSED[res.status];
+      if (refused) return { kind: refused, grant };
+      if (!res.ok) return { kind: "away" };
       try {
         return { kind: "ok", json: JSON.parse(text), version: res.headers.get("etag"), grant };
       } catch {

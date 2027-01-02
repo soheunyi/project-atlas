@@ -18,7 +18,7 @@ async function setup(first: Partial<Record<string, Partial<Project>>> = {}) {
     [A]: { title: "Tides", version: "v1", grant: G1 }, [B]: { title: "Ovens", version: "w1", grant: G1 }, [C]: { title: "Kites", version: "x1", grant: G1 },
   };
   for (const [id, more] of Object.entries(first)) Object.assign(base[id]!, more);
-  const hub = { projects: base, gone: new Set<string>(), refused: new Set<string>(), down: false, itemGrant: undefined as string | null | undefined };
+  const hub = { projects: base, gone: new Set<string>(), refused: new Set<string>(), down: false, unpinned: false, itemGrant: undefined as string | null | undefined };
   const asked: string[] = [], held: { path: string; go: () => void }[] = [], hold = new Set<string>();
   const answer = (path: string, pinned: string | null): Response => {
     if (hub.down) return new Response("{}", { status: 503 });
@@ -37,6 +37,7 @@ async function setup(first: Partial<Record<string, Partial<Project>>> = {}) {
       };
       return Response.json(overview, { headers });
     }
+    if (hub.unpinned) return new Response("{}", { status: 428, headers });
     if (pinned !== `"${version}"`) return new Response("{}", { status: 412, headers });
     return Response.json({ format: 1, id: item, text: `${item} of ${title} under ${grant?.[0]}` }, { headers });
   };
@@ -103,11 +104,12 @@ describe("a new grant of the project on the screen", () => {
     expect(reader.get().names).toEqual({ [A]: "Harbours", [B]: "Ovens", [C]: "Kites" });
   });
 
-  it.each(["a text", "a refused text", "a missing text"])("is noticed with %s, which is not shown, and waits for the user", async (what) => {
+  it.each(["a text", "a refused text", "a missing text", "a text whose version got lost"])("is noticed with %s, which is not shown, and waits for the user", async (what) => {
     const { hub, reader, asked, text, html, all } = await setup();
     await reader.open("current");
     regrant(hub, A, G2, { title: "Harbours", ...(what === "a refused text" ? { version: "v2" } : {}) });
     if (what === "a missing text") hub.gone.add("note-1");
+    hub.unpinned = what === "a text whose version got lost";
     await reader.open("note-1");
     expect(reader.get()).toMatchObject({ phase: "ready", chosen: A, view: null, blank: "regranted", items: {}, names: {}, newer: false });
     for (const word of ["Tides", "Harbours", "Ovens", "under 1", "under 2"]) expect(all()).not.toContain(word);
@@ -115,6 +117,7 @@ describe("a new grant of the project on the screen", () => {
     const before = asked.length;
     await settle();
     expect(asked).toHaveLength(before);
+    hub.unpinned = false;
     await reader.refresh();
     await reader.open("current");
     expect(text("current")).toBe("current of Harbours under 2");
@@ -155,6 +158,34 @@ describe("the same grant", () => {
     regrant(hub, A, G1, { version: "v2" });
     await reader.open("record-1");
     expect([text("current"), text("record-1"), reader.get().newer]).toEqual(["current of Tides under 1", "waiting", true]);
+  });
+});
+
+describe("a version that gets lost on the way", () => {
+  it("fails one text under the same grant, which can be tried again, and keeps the others", async () => {
+    const { hub, reader, asked, text, html } = await setup();
+    await reader.open("current");
+    hub.unpinned = true;
+    await reader.open("record-1");
+    expect(reader.get()).toMatchObject({ newer: false, away: false, blank: null, view: { version: '"v1"' } });
+    expect([text("current"), text("record-1")]).toEqual(["current of Tides under 1", "failed"]);
+    expect(html()).not.toContain("Open it again");
+    const before = asked.length;
+    await settle();
+    expect(asked).toHaveLength(before);
+    hub.unpinned = false;
+    await reader.open("record-1");
+    expect(text("record-1")).toBe("record-1 of Tides under 1");
+  });
+
+  it("is no proof without a grant", async () => {
+    const { hub, reader, all } = await setup();
+    await reader.open("current");
+    hub.unpinned = true;
+    hub.itemGrant = null;
+    await reader.open("note-1");
+    expect(reader.get()).toMatchObject({ view: null, blank: "regranted", items: {}, names: {} });
+    expect(all()).not.toContain("Tides");
   });
 });
 
