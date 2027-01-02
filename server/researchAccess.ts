@@ -120,20 +120,7 @@ export class ResearchGrants {
 
   /** `file` has no default. Its folder must exist and be private to this account. */
   constructor(file: string) {
-    prepareFile(file);
-    this.db = new DatabaseSync(file);
-    try {
-      this.db.exec("PRAGMA busy_timeout=1000");
-      this.locked(() => {
-        const version = this.db.prepare("PRAGMA user_version").get()?.user_version;
-        // An empty file: new, or its first opening was interrupted.
-        if (version === 0 && !this.db.prepare("SELECT 1 FROM sqlite_schema").get()) this.db.exec(SCHEMA);
-        else if (version !== 1) throw new Error("Unexpected version of the research grants");
-      });
-    } catch (err) {
-      this.db.close();
-      throw err;
-    }
+    this.db = openGrantFile(file, APPLICATION, SCHEMA, "research grants");
   }
 
   close(): void {
@@ -175,7 +162,7 @@ export class ResearchGrants {
   }
 }
 
-function inTransaction<T>(db: DatabaseSync, fn: () => T): T {
+export function inTransaction<T>(db: DatabaseSync, fn: () => T): T {
   db.exec("BEGIN IMMEDIATE");
   try {
     const result = fn();
@@ -218,31 +205,50 @@ function toGrant(row: Record<string, unknown>): ResearchGrant {
   return { id: String(row.id), phone: String(row.phone), project: String(row.project), epoch: String(row.epoch), scope: row.scope, grantedAt: Number(row.granted_at) };
 }
 
+/** Opens or creates a private database of grants. `schema` must set the application ID and version 1. */
+export function openGrantFile(file: string, application: number, schema: string, what: string): DatabaseSync {
+  prepareFile(file, application, what);
+  const db = new DatabaseSync(file);
+  try {
+    db.exec("PRAGMA busy_timeout=1000");
+    inTransaction(db, () => {
+      const version = db.prepare("PRAGMA user_version").get()?.user_version;
+      // An empty file: new, or its first opening was interrupted.
+      if (version === 0 && !db.prepare("SELECT 1 FROM sqlite_schema").get()) db.exec(schema);
+      else if (version !== 1) throw new Error(`Unexpected version of the ${what}`);
+    });
+    return db;
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+}
+
 // Looks before SQLite opens the file, because opening a database can already change files next to it.
 // Closing a file drops the SQLite locks of this process on it, so do not open the store again inside locked().
-function prepareFile(file: string): void {
-  if (!path.isAbsolute(file)) throw new Error("The research grants need an absolute path");
-  if (!isPrivate(path.dirname(file), true)) throw new Error("The folder of the research grants does not exist");
-  for (const suffix of ["-journal", "-wal", "-shm"]) isPrivate(file + suffix, false);
-  const exists = isPrivate(file, false);
+function prepareFile(file: string, application: number, what: string): void {
+  if (!path.isAbsolute(file)) throw new Error(`The ${what} need an absolute path`);
+  if (!isPrivate(path.dirname(file), true, what)) throw new Error(`The folder of the ${what} does not exist`);
+  for (const suffix of ["-journal", "-wal", "-shm"]) isPrivate(file + suffix, false, what);
+  const exists = isPrivate(file, false, what);
   const fd = openSync(file, exists ? "r" : "wx", 0o600);
   try {
     const header = Buffer.alloc(100);
     const length = exists ? readSync(fd, header, 0, 100, 0) : 0;
     // The SQLite file format keeps the application ID at byte 68.
-    if (length !== 0 && (length !== 100 || header.toString("latin1", 0, 16) !== "SQLite format 3\0" || header.readUInt32BE(68) !== APPLICATION)) {
-      throw new Error("This file does not hold research grants");
+    if (length !== 0 && (length !== 100 || header.toString("latin1", 0, 16) !== "SQLite format 3\0" || header.readUInt32BE(68) !== application)) {
+      throw new Error(`This file does not hold ${what}`);
     }
   } finally {
     closeSync(fd);
   }
 }
 /** False if nothing is there. */
-function isPrivate(file: string, folder: boolean): boolean {
+function isPrivate(file: string, folder: boolean, what: string): boolean {
   const st = lstatSync(file, { throwIfNoEntry: false });
   if (!st) return false;
   if ((folder ? !st.isDirectory() : !st.isFile() || st.nlink !== 1) || st.mode & 0o077 || st.uid !== process.getuid?.()) {
-    throw new Error("The research grants need a private file and folder");
+    throw new Error(`The ${what} need a private file and folder`);
   }
   return true;
 }
