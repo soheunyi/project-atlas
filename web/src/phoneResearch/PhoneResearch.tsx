@@ -1,7 +1,7 @@
 // CURRENT, History and Notes of a project on the phone. Everything here is a copy to read, and nothing can be changed
 // or started. The look comes from the phone view of the Hub.
 
-import { useEffect, useId, useState, useSyncExternalStore, type ReactNode } from "react";
+import { Component, createRef, useEffect, useId, useState, useSyncExternalStore, type ReactNode } from "react";
 import { CURRENT, type PhoneCopy, type PhoneRecord, type PhoneSync } from "../../../shared/phoneResearch.ts";
 import { PhoneHead } from "../hubPhone/PhoneHead.tsx";
 import { phoneText } from "../hubPhone/phoneText.tsx";
@@ -49,7 +49,7 @@ export function PhoneResearch({ reader, now, startTab = "History" }: { reader: R
   if (sync?.stale) warnings.push(`${STALE[sync.stale.reason]} Since ${when(sync.stale.since, now)}.`);
   if (copy && copy.omitted > 0) warnings.push(copy.omitted === 1 ? "The laptop left 1 file out of this copy." : `The laptop left ${copy.omitted} files out of this copy.`);
   return (
-    <main className="ov hp pr">
+    <Steady of={`${chosen} ${view?.version} ${tab}`}>
       <PhoneHead id={id} projects={names} chosen={chosen} onChoose={(p) => void reader.choose(p)} warnings={warnings} tabs={TABS} tab={tab} onTab={setTab} now={now} times={copy && sync ? [
         { name: "Copy from", at: copy.copiedAt, none: "" },
         { name: "Laptop last seen", at: sync.laptopSeenAt, none: "Not yet" },
@@ -64,8 +64,30 @@ export function PhoneResearch({ reader, now, startTab = "History" }: { reader: R
           ? <Parts key={chosen} tab={tab} copy={copy} state={state} reader={reader} now={now} />
           : <Blank why={state.blank} reader={reader} />}
       </div>
-    </main>
+    </Steady>
   );
+}
+
+/** The page. What the user reads stays at its place on the screen when a line above it comes or goes by itself. */
+class Steady extends Component<{ of: string; children: ReactNode }> {
+  private page = createRef<HTMLElement>();
+  private parts() {
+    const box = this.page.current?.querySelector(".hp-scroll"), first = box?.firstElementChild;
+    return box && first ? { box, top: first.getBoundingClientRect().top } : null;
+  }
+  override getSnapshotBeforeUpdate() {
+    return this.parts();
+  }
+  override componentDidUpdate(was: { of: string }, _state: unknown, before: ReturnType<Steady["parts"]>) {
+    const now = this.parts();
+    if (!before || !now || was.of !== this.props.of || before.box !== now.box || before.top === now.top) return;
+    // On its side the phone scrolls the whole page.
+    const scrolls = getComputedStyle(now.box).overflowY === "auto" ? now.box : this.page.current!;
+    scrolls.scrollTop += now.top - before.top;
+  }
+  override render() {
+    return <main ref={this.page} className="ov hp pr">{this.props.children}</main>;
+  }
 }
 
 function Alone({ title, children }: { title: string; children: ReactNode }) {

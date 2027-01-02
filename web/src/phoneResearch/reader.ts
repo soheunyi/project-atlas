@@ -67,6 +67,11 @@ export function createReader(ask: typeof fetch = (...args) => fetch(...args)) {
   let turn = new AbortController();
   /** For the overview. Ends with the next look, because only the newest one surely came after a change of access. */
   let looking = new AbortController();
+  /** The look that is on its way: its place in the order of the requests, and a grant that it must not bring back. */
+  let pending: { order: number; not?: Grant } | null = null;
+  let order = 0;
+  let lookedAt = 0;
+  let polls = 0;
   /** Ends when the titles on their way could belong to an earlier grant. Whoever ends it looks for them again. */
   let naming = new AbortController();
   /** Projects whose title is not known, or has to be confirmed. */
@@ -109,6 +114,7 @@ export function createReader(ask: typeof fetch = (...args) => fetch(...args)) {
     life.abort();
     turn.abort();
     looking.abort();
+    pending = null;
     naming.abort();
     grants.clear();
     set({ ...EMPTY, phase: "ended", why });
@@ -144,17 +150,26 @@ export function createReader(ask: typeof fetch = (...args) => fetch(...args)) {
 
   /**
    * Asks for the overview. `take` puts a newer copy on the screen. Without it, the newer copy is only offered. Takes the
-   * place of a look that is still on its way. False if that happened to this one, or if the access is gone.
+   * place of a look that is still on its way. False if that happened to this one, or if the access is gone. A `quiet`
+   * look leaves the reason for an empty page there until it knows better.
    */
-  async function look(take: boolean): Promise<boolean> {
+  async function look(take: boolean, quiet = false): Promise<boolean> {
     const project = state.chosen;
     if (state.phase !== "ready" || project === null) return false;
     looking.abort();
     const { signal } = (looking = new AbortController());
-    if (!state.view) set({ blank: "loading" });
+    const own: NonNullable<typeof pending> = (pending = { order: ++order });
+    lookedAt = Date.now();
+    if (!state.view && !quiet) set({ blank: "loading" });
     set({ busy: take });
     const answer = await get(`/${project}`, signal);
     if (signal.aborted || answer.kind === "stopped") return false;
+    pending = null;
+    // It was on its way while a text showed a later grant.
+    if (own.not !== undefined && judged(answer) && answer.grant === own.not) {
+      set({ busy: false });
+      return false;
+    }
     if (answer.kind === "sign-in" || answer.kind === "access") {
       end(answer.kind);
       return false;
@@ -250,6 +265,19 @@ export function createReader(ask: typeof fetch = (...args) => fetch(...args)) {
       // A copy that the user already asked for is still taken.
       await look(state.busy);
     },
+    /** When the page last asked for the overview, for whatever reason. */
+    lookedAt: () => lookedAt,
+    /**
+     * For a page that stays open: a check that never takes the place of another request and never changes the screen for
+     * a newer copy. It confirms one other title each time, so its cost does not grow with the number of projects.
+     */
+    async poll(): Promise<void> {
+      if (state.phase !== "ready" || pending || state.blank === "regranted") return;
+      const others = state.projects.filter((p) => p !== state.chosen);
+      if (others.length > 0) due.add(others[polls++ % others.length]!);
+      naming.abort();
+      await look(false, true);
+    },
     /** Loads one text of the copy on the screen. */
     async open(id: string): Promise<void> {
       const { view, chosen } = state;
@@ -261,11 +289,20 @@ export function createReader(ask: typeof fetch = (...args) => fetch(...args)) {
       // The Hub has another copy by now and would refuse.
       if (state.newer) return put({ state: "waiting" });
       put({ state: "loading" });
+      const mine = ++order, before = grants.get(chosen!);
       const answer = await get(`/${chosen}/items/${id}`, signal, view.version);
       if (signal.aborted || answer.kind === "stopped") return;
       if (answer.kind === "sign-in" || answer.kind === "access") return end(answer.kind);
       // Loading the rest again by itself could go on for ever with a server that names the grant only sometimes.
-      if (judged(answer) && !sameGrant(chosen!, answer.grant)) return;
+      if (judged(answer) && !sameGrant(chosen!, answer.grant)) {
+        // An overview that was asked before this text can be from before the change. A later one may still come, but
+        // not with the grant that has just ended.
+        if (pending && pending.order < mine) {
+          looking.abort();
+          pending = null;
+        } else if (pending && before !== undefined) pending.not = before;
+        return;
+      }
       if (answer.kind === "changed" || (answer.kind === "ok" && answer.version !== view.version)) return put({ state: "waiting" }, { newer: true });
       if (answer.kind === "none") return put({ state: "missing" });
       const item = answer.kind === "ok" ? readItem(answer.json, id) : null;

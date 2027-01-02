@@ -359,6 +359,88 @@ describe("the newest look at the Hub", () => {
     expect(reader.get()).toMatchObject({ blank: null, items: {}, view: { overview: { title: "Lagoons" } } });
   });
 
+  describe.each(["412", "428", "200"])("beside a text that is answered with %s under a new grant", (status) => {
+    const change = (hub: Awaited<ReturnType<typeof setup>>["hub"], more: Partial<Project> = {}) => {
+      hub.unpinned = status === "428";
+      regrant(hub, A, G2, { title: "Harbours", ...(status === "412" ? { version: "v2" } : {}), ...more });
+    };
+
+    it("does not bring the old title back when it was asked first and comes last", async () => {
+      const { hub, reader, held, hold, html, all } = await setup();
+      hold.add(`/${A}`);
+      const looking = reader.check();
+      await settle();
+      change(hub);
+      await reader.open("record-1");
+      expect(reader.get()).toMatchObject({ view: null, blank: "regranted" });
+      held[0]!.go();
+      await looking;
+      expect(reader.get()).toMatchObject({ view: null, blank: "regranted", names: {}, items: {}, busy: false });
+      expect(html()).toContain("Open it again");
+      expect(all()).not.toContain("Tides");
+      hold.clear();
+      hub.unpinned = false;
+      await reader.refresh();
+      expect(reader.get()).toMatchObject({ view: { overview: { title: "Harbours" } }, names: { [A]: "Harbours", [B]: "Ovens", [C]: "Kites" } });
+    });
+
+    it("is dropped by the text when it was asked first and comes first", async () => {
+      const { hub, reader, held, hold, all } = await setup();
+      hold.add(`/${A}`).add(`/${A}/items/record-1`);
+      const looking = reader.check();
+      await settle();
+      change(hub);
+      const opening = reader.open("record-1");
+      await settle();
+      held[0]!.go();
+      await looking;
+      expect(reader.get().view?.overview.title).toBe("Tides");
+      held[1]!.go();
+      await opening;
+      expect(reader.get()).toMatchObject({ view: null, blank: "regranted", names: {} });
+      expect(all()).not.toContain("Tides");
+    });
+
+    it("counts when it was asked after the text", async () => {
+      const { hub, reader, held, hold, all } = await setup();
+      hold.add(`/${A}`).add(`/${A}/items/record-1`);
+      change(hub);
+      const opening = reader.open("record-1");
+      await settle();
+      const looking = reader.check();
+      await settle();
+      held[0]!.go();
+      await opening;
+      expect(reader.get()).toMatchObject({ view: null, blank: "regranted" });
+      held[1]!.go();
+      await looking;
+      expect(reader.get()).toMatchObject({ blank: null, view: { overview: { title: "Harbours" } }, names: { [A]: "Harbours" } });
+      expect(all()).not.toContain("Tides");
+    });
+  });
+
+  it("does not bring back the grant that has ended, even if it was asked after the text", async () => {
+    const { hub, reader, held, hold, all } = await setup();
+    hold.add(`/${A}`).add(`/${A}/items/record-1`);
+    // The Hub can answer two requests in another order than they were asked: here the text last.
+    regrant(hub, A, G2);
+    const opening = reader.open("record-1");
+    regrant(hub, A, G1);
+    const looking = reader.check();
+    await settle();
+    expect(held.map((h) => h.path)).toEqual([`/${A}/items/record-1`, `/${A}`]);
+    held[0]!.go();
+    await opening;
+    held[1]!.go();
+    await looking;
+    expect(reader.get()).toMatchObject({ view: null, blank: "regranted", names: {}, busy: false });
+    expect(all()).not.toContain("Tides");
+    hold.clear();
+    regrant(hub, A, G2, { title: "Harbours" });
+    await reader.refresh();
+    expect(reader.get()).toMatchObject({ blank: null, view: { overview: { title: "Harbours" } } });
+  });
+
   it("ends a late one when access is lost", async () => {
     const { hub, reader, held, hold } = await setup();
     hold.add(`/${A}`);

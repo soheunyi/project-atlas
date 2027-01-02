@@ -10,13 +10,12 @@ import "../hubPhone/hubPhone.css";
 import "./phoneResearch.css";
 import { PhoneResearch } from "./PhoneResearch.tsx";
 import { createReader } from "./reader.ts";
+import { checkWhileOpen } from "./whileOpen.ts";
 
 const reader = createReader();
 void reader.start();
-// The phone keeps a page for days. When it comes back, access may be gone or a newer copy may be there.
-document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") void reader.check();
-});
+// The phone keeps a page for days. Meanwhile access may be gone or a newer copy may be there.
+checkWhileOpen(reader);
 // A page that the browser kept whole shows old texts before anyone asked, so it starts again.
 window.addEventListener("pageshow", (e) => {
   if (e.persisted) location.reload();

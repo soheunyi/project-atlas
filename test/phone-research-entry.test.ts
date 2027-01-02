@@ -170,3 +170,20 @@ it("shows the newest of two slow overviews after two new grants", async () => {
   await second;
   expect(reader.get()).toMatchObject({ newer: false, items: {}, view: { version: '"v3"', overview: { title: "Lagoons" } } });
 });
+
+it.each([["412", 412], ["428", 428]])("does not bring an old title back with a late overview after a %s", async (_name, status) => {
+  const { reader, ids, again, way, held, statuses } = await setup();
+  way.slow = true;
+  const looking = reader.check();
+  await expect.poll(() => held.length).toBe(1);
+  again(ids[0], { title: "Harbours", ...(status === 412 ? { version: "v2" } : {}) });
+  way.dropsVersion = status === 428;
+  await reader.open("note-1");
+  expect(statuses.at(-1)).toBe(status);
+  way.slow = false;
+  held[0]!();
+  await looking;
+  expect(reader.get()).toMatchObject({ view: null, blank: "regranted", names: {}, items: {} });
+  await reader.refresh();
+  expect(reader.get()).toMatchObject({ view: { overview: { title: "Harbours" } } });
+});
